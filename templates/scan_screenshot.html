@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Screenshot Scan — ScamShield</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <header class="navbar">
+        <a href="/" class="brand">
+            <span class="brand-icon">S</span>
+            <span>ScamShield</span>
+        </a>
+        <nav class="nav-links">
+            <a href="/">Home</a>
+            <a href="/#analyzer">Analyze</a>
+            <a href="/check-number">Check Number</a>
+            <a href="/scan">Link Scan</a>
+            <a href="/scan-app">App Scan</a>
+            <a href="/scan-screenshot" class="active">Screenshot Scan</a>
+            <a href="/report">Report</a>
+            <a href="/safety">Safety Guide</a>
+            {% if current_user %}
+            <a href="/logout" class="nav-login-btn" title="Log out of {{ current_user }}">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Logout ({{ current_user }})</span>
+            </a>
+            {% else %}
+            <a href="/login" class="nav-login-btn">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Login</span>
+            </a>
+            {% endif %}
+        </nav>
+    </header>
+
+    <main class="page-wrap">
+        <div class="page-card">
+            <div class="pill">
+                <span class="pill-dot"></span>
+                <span>OCR Screenshot Scanner</span>
+            </div>
+            <h1>Scan a Screenshot</h1>
+            <p class="page-subtitle">Upload a screenshot of any SMS, WhatsApp chat, or call log to extract and check both the message and phone numbers.</p>
+
+            {% if error %}
+            <div class="warn-box" style="margin-top: 0; margin-bottom: 18px;">{{ error }}</div>
+            {% endif %}
+
+            <form method="POST" action="{{ url_for('scan_screenshot') }}" enctype="multipart/form-data">
+                <div class="field-group">
+                    <label class="field-label" for="screenshot">Upload Screenshot (PNG, JPG, JPEG, WEBP)</label>
+                    <input id="screenshot" name="screenshot" type="file" accept=".png,.jpg,.jpeg,.webp" class="dark-input" required>
+                </div>
+
+                <div class="action-row" style="margin-top: 0;">
+                    <button type="submit" class="check-btn">Scan Screenshot</button>
+                    <a href="/scan-screenshot" class="clear-btn" style="text-align: center; text-decoration: none; display: inline-flex; align-items: center; justify-content: center;">Clear</a>
+                </div>
+            </form>
+
+            {% if msg_result %}
+            <div class="{{ 'warn-box' if msg_result.is_scam else 'ok-box' }}" style="margin-top: 22px;">
+                <strong>{{ msg_result.status }}</strong> ({{ msg_result.confidence }}%)<br>
+                <span>Category: {{ msg_result.category }}</span>
+            </div>
+
+            <div class="field-group" style="margin-top: 18px;">
+                <label class="field-label">Extracted Text</label>
+                <pre class="dark-input" style="white-space: pre-wrap; margin: 0;">{{ extracted_text }}</pre>
+            </div>
+
+            <div class="field-group" style="margin-top: 18px;">
+                <label class="field-label">Extracted Phone Numbers</label>
+                {% if phone_findings %}
+                <ul style="margin: 8px 0 0 18px; padding: 0;">
+                    {% for item in phone_findings %}
+                    <li style="margin-bottom: 6px;">
+                        <strong>{{ item.number }}</strong> —
+                        <span>{{ "SCAM ALERT" if item.is_scam else "SAFE FORMAT" }}</span>
+                        ({{ item.reason }})
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% else %}
+                <p class="page-subtitle" style="margin: 0;">No phone numbers detected in the screenshot.</p>
+                {% endif %}
+            </div>
+            {% endif %}
+        </div>
+    </main>
+</body>
+</html>

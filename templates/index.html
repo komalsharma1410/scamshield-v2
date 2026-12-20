@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ScamShield — AI-Powered Digital Safety</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <header class="navbar">
+        <a href="/" class="brand">
+            <span class="brand-icon">S</span>
+            <span>ScamShield</span>
+        </a>
+        <nav class="nav-links">
+            <a href="/" class="active">Home</a>
+            <a href="#analyzer">Analyze</a>
+            <a href="/check-number">Check Number</a>
+            <a href="/scan">Link Scan</a>
+            <a href="/scan-app">App Scan</a>
+            <a href="/report">Report</a>
+            <a href="/safety">Safety Guide</a>
+            {% if current_user %}
+            <a href="/logout" class="nav-login-btn" title="Log out of {{ current_user }}">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Logout ({{ current_user }})</span>
+            </a>
+            {% else %}
+            <a href="/login" class="nav-login-btn">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Login</span>
+            </a>
+            {% endif %}
+        </nav>
+    </header>
+
+    <section class="hero">
+        <div>
+            <div class="pill">
+                <span class="pill-dot"></span>
+                <span>AI-Powered Digital Safety</span>
+            </div>
+
+            <h1>
+                Detect <span class="accent-cyan">Fake.</span><br>
+                <span class="accent-blue">Scam. Harm.</span><br>
+                Instantly.
+            </h1>
+
+            <p class="hero-copy">
+                Paste any suspicious SMS, WhatsApp text, or call/arrest threat below. ScamShield checks phishing patterns, digital arrest lures, suspicious links, and risky apps.
+            </p>
+
+            <div class="cta-row">
+                <a href="#analyzer" class="btn-primary">Analyze Now &mdash; It's Free</a>
+                <a href="/safety" class="btn-secondary">Safety Guide</a>
+            </div>
+
+            <div class="stats-row">
+                <div>
+                    <div class="stat-num">5<span>+</span></div>
+                    <div class="stat-label">Safety Tools</div>
+                </div>
+                <div>
+                    <div class="stat-num">NB<span>&check;</span></div>
+                    <div class="stat-label">ML Classifier</div>
+                </div>
+                <div>
+                    <div class="stat-num">AI<span>&check;</span></div>
+                    <div class="stat-label">Instant Scoring</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="preview-stack">
+            <div class="risk-card">
+                <div class="risk-top">
+                    <div>
+                        <div class="mini-label">Threat Signal Example</div>
+                        <div class="score-big">High Risk</div>
+                    </div>
+                    <span class="badge-critical">Scam Alert</span>
+                </div>
+                <div class="sample-quote">
+                    "URGENT: Your bank account will be blocked today. Share OTP immediately to verify..."
+                </div>
+                <ul class="flag-list">
+                    <li><span class="flag-dot">!</span> Urgent / threat wording detected</li>
+                    <li><span class="flag-dot">!</span> OTP or credential request pattern</li>
+                    <li><span class="flag-dot">!</span> High-pressure action prompt</li>
+                </ul>
+            </div>
+
+            <div class="safe-preview">
+                <div>
+                    <div class="safe-title">Everyday Safe Message</div>
+                    <div class="safe-sub">"Hey, are we meeting at the lab after class today?"</div>
+                </div>
+                <span class="badge-safe">Looks Safe</span>
+            </div>
+        </div>
+    </section>
+
+    <section id="analyzer" class="analyzer-section">
+        <div class="analyzer-card">
+            <h2>Live Message Checker</h2>
+            <p class="analyzer-sub">Test any message below using your trained ScamShield model.</p>
+
+            <textarea id="msgBox" placeholder="Paste suspicious message, email, SMS, or digital arrest threat here..."></textarea>
+
+            <div class="sample-row">
+                <button type="button" class="sample-btn" onclick="loadSample('scam')">Try Phishing Sample</button>
+                <button type="button" class="sample-btn" onclick="loadSample('arrest')">Try Digital Arrest Sample</button>
+                <button type="button" class="sample-btn" onclick="loadSample('safe')">Try Safe Sample</button>
+            </div>
+
+            <div class="action-row">
+                <button type="button" id="checkBtn" class="check-btn" onclick="runCheck()">Check Message</button>
+                <button type="button" class="clear-btn" onclick="clearForm()">Clear</button>
+            </div>
+
+            <div id="resultBox" class="result-box">
+                <h3 id="statusLabel"></h3>
+                <p id="confidenceLabel"></p>
+            </div>
+        </div>
+    </section>
+
+    <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

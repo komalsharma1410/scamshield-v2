@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>App Scan — ScamShield</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <header class="navbar">
+        <a href="/" class="brand">
+            <span class="brand-icon">S</span>
+            <span>ScamShield</span>
+        </a>
+        <nav class="nav-links">
+            <a href="/">Home</a>
+            <a href="/#analyzer">Analyze</a>
+            <a href="/check-number">Check Number</a>
+            <a href="/scan">Link Scan</a>
+            <a href="/scan-app" class="active">App Scan</a>
+            <a href="/report">Report</a>
+            <a href="/safety">Safety Guide</a>
+            {% if current_user %}
+            <a href="/logout" class="nav-login-btn" title="Log out of {{ current_user }}">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Logout ({{ current_user }})</span>
+            </a>
+            {% else %}
+            <a href="/login" class="nav-login-btn">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Login</span>
+            </a>
+            {% endif %}
+        </nav>
+    </header>
+
+    <main class="page-wrap">
+        <div class="page-card">
+            <div class="pill">
+                <span class="pill-dot"></span>
+                <span>Malicious App &amp; APK Check</span>
+            </div>
+            <h1>Scan App / APK Name</h1>
+            <p class="page-subtitle">Check a suspicious app name, `.apk` filename, or remote-access tool before installing it.</p>
+
+            <form method="POST">
+                <div class="field-group">
+                    <label class="field-label" for="app_name">App Name or APK File</label>
+                    <input id="app_name" name="app_name" type="text" class="dark-input" placeholder="e.g. Bank_KYC_Update.apk or AnyDesk" value="{{ app_name or '' }}" required>
+                </div>
+                <div class="sample-row" style="margin-bottom: 14px;">
+                    <button type="button" class="sample-btn" onclick="document.getElementById('app_name').value='Bank_KYC_Update.apk'">
+                        Try Fake KYC APK
+                    </button>
+                    <button type="button" class="sample-btn" onclick="document.getElementById('app_name').value='AnyDesk Remote Support'">
+                        Try Remote Access App
+                    </button>
+                </div>
+                <button type="submit" class="btn-primary">Check App Risk</button>
+            </form>
+
+            {% if status %}
+            <div class="{% if is_risky %}warn-box{% else %}ok-box{% endif %}">
+                <strong>{{ status }}</strong><br>
+                <span>{{ detail }}</span>
+                {% if flags %}
+                <ul style="margin: 10px 0 0; padding-left: 18px;">
+                    {% for f in flags %}
+                    <li>{{ f }}</li>
+                    {% endfor %}
+                </ul>
+                {% endif %}
+            </div>
+            {% endif %}
+        </div>
+    </main>
+</body>
+</html>

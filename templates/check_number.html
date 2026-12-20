@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Check Number — ScamShield</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <header class="navbar">
+        <a href="/" class="brand">
+            <span class="brand-icon">S</span>
+            <span>ScamShield</span>
+        </a>
+        <nav class="nav-links">
+            <a href="/">Home</a>
+            <a href="/#analyzer">Analyze</a>
+            <a href="/check-number" class="active">Check Number</a>
+            <a href="/scan">Link Scan</a>
+            <a href="/scan-app">App Scan</a>
+            <a href="/report">Report</a>
+            <a href="/safety">Safety Guide</a>
+            {% if current_user %}
+            <a href="/logout" class="nav-login-btn" title="Log out of {{ current_user }}">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Logout ({{ current_user }})</span>
+            </a>
+            {% else %}
+            <a href="/login" class="nav-login-btn">
+                <svg class="nav-login-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M20 21a8 8 0 0 0-16 0"></path>
+                    <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+                <span>Login</span>
+            </a>
+            {% endif %}
+        </nav>
+    </header>
+
+    <main class="page-wrap">
+        <div class="page-card">
+            <div class="pill">
+                <span class="pill-dot"></span>
+                <span>Caller &amp; Number Check</span>
+            </div>
+            <h1>Check Phone Number</h1>
+            <p class="page-subtitle">Enter a phone number or use the demo sample to show how ScamShield flags suspicious numbers.</p>
+
+            <form method="POST">
+                <div class="field-group">
+                    <label class="field-label" for="phone">Phone number</label>
+                    <input id="phone" name="phone" type="text" class="dark-input" placeholder="e.g. 1234567890" value="{{ phone or '' }}" required>
+                </div>
+                <div class="sample-row" style="margin-bottom: 14px;">
+                    <button type="button" class="sample-btn" onclick="document.getElementById('phone').value='1234567890'">
+                        Fill Demo Scam Number (1234567890)
+                    </button>
+                </div>
+                <button type="submit" class="btn-primary">Check Number</button>
+            </form>
+
+            {% if result %}
+            <div class="{% if is_scam_num %}warn-box{% else %}info-box{% endif %}">{{ result }}</div>
+            {% endif %}
+        </div>
+    </main>
+</body>
+</html>
