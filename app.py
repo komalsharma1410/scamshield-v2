@@ -328,11 +328,20 @@ def scan_screenshot():
 def signup():
     error = None
     info = None
-    otp_sent = bool(session.get("pending_signup"))
+
     pending = session.get("pending_signup") or {}
+    if pending and datetime.utcnow().timestamp() > pending.get("expires_at", 0):
+        session.pop("pending_signup", None)
+        pending = {}
+    otp_sent = bool(pending)
 
     if request.method == "POST":
         action = (request.form.get("action") or "send_otp").strip()
+
+        if action == "restart":
+            session.pop("pending_signup", None)
+            return redirect(url_for("signup"))
+
         users = _load_json(USERS_FILE, {})
 
         if action == "verify_otp":
@@ -343,6 +352,7 @@ def signup():
                 otp_sent = False
             elif datetime.utcnow().timestamp() > pending.get("expires_at", 0):
                 session.pop("pending_signup", None)
+                pending = {}
                 error = "OTP expired. Please request a new one."
                 otp_sent = False
             elif not secrets.compare_digest(entered_otp, str(pending.get("otp", ""))):
