@@ -340,96 +340,103 @@ def scan_screenshot():
     )
 
 
+@app.route("/ping-signup")
+def ping_signup():
+    return "SIGNUP_ROUTE_ALIVE", 200
+
+
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
-    error = None
-    info = None
-
-    pending = session.get("pending_signup") or {}
-    if pending and _now_ts() > pending.get("expires_at", 0):
-        session.pop("pending_signup", None)
-        pending = {}
-    otp_sent = bool(pending)
-
-    if request.method == "POST":
-        action = (request.form.get("action") or "send_otp").strip()
-
-        if action == "restart":
+    try:
+        if request.method == "POST" and request.form.get("action") == "restart":
             session.pop("pending_signup", None)
             return redirect(url_for("signup"))
 
-        users = _load_json(USERS_FILE, {})
+        pending = session.get("pending_signup")
+        if not isinstance(pending, dict):
+            pending = {}
+        if pending and _now_ts() > float(pending.get("expires_at", 0) or 0):
+            session.pop("pending_signup", None)
+            pending = {}
 
-        if action == "verify_otp":
-            entered_otp = (request.form.get("otp") or "").strip()
-            pending = session.get("pending_signup") or {}
-            if not pending:
-                error = "OTP session expired. Please request a new OTP."
-                otp_sent = False
-            elif _now_ts() > pending.get("expires_at", 0):
-                session.pop("pending_signup", None)
-                pending = {}
-                error = "OTP expired. Please request a new one."
-                otp_sent = False
-            elif not secrets.compare_digest(entered_otp, str(pending.get("otp", ""))):
-                error = "Invalid OTP. Please check your email and try again."
-                otp_sent = True
-            else:
-                username = pending["username"]
-                if username in users:
-                    error = "Username is already taken."
+        error = None
+        info = None
+        otp_sent = bool(pending)
+
+        if request.method == "POST":
+            action = (request.form.get("action") or "send_otp").strip()
+            users = _load_json(USERS_FILE, {})
+            if not isinstance(users, dict):
+                users = {}
+
+            if action == "verify_otp":
+                entered_otp = (request.form.get("otp") or "").strip()
+                if not pending:
+                    error = "OTP session expired. Enter your details again."
+                    otp_sent = False
+                elif not secrets.compare_digest(entered_otp, str(pending.get("otp", ""))):
+                    error = "Invalid OTP. Please check your email and try again."
                     otp_sent = True
                 else:
-                    users[username] = {
-                        "email": pending["email"],
-                        "password_hash": pending["password_hash"],
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    _save_json(USERS_FILE, users)
-                    session.pop("pending_signup", None)
-                    session["user"] = username
-                    return redirect(url_for("report"))
-        else:
-            username = (request.form.get("username") or "").strip()
-            email = (request.form.get("email") or "").strip().lower()
-            password = request.form.get("password") or ""
-
-            if not username or not email or not password:
-                error = "Username, Gmail address, and password are all required."
-            elif not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username):
-                error = "Username must be 3-24 characters (letters, numbers, _, ., -)."
-            elif username in users:
-                error = "That username is already registered."
-            elif not email.endswith("@gmail.com"):
-                error = "Please enter a valid @gmail.com address."
-            elif len(password) < 6:
-                error = "Password must be at least 6 characters."
+                    username = pending["username"]
+                    if username in users:
+                        error = "Username is already taken."
+                        otp_sent = True
+                    else:
+                        users[username] = {
+                            "email": pending["email"],
+                            "password_hash": pending["password_hash"],
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        _save_json(USERS_FILE, users)
+                        session.pop("pending_signup", None)
+                        session["user"] = username
+                        return redirect(url_for("report"))
             else:
-                otp = f"{random.randint(100000, 999999)}"
-                ok, send_err = send_otp_email(email, otp)
-                if not ok:
-                    error = send_err
-                else:
-                    session["pending_signup"] = {
-                        "username": username,
-                        "email": email,
-                        "password_hash": _hash_password(password),
-                        "otp": otp,
-                        "expires_at": _now_ts() + 600,
-                    }
-                    pending = session["pending_signup"]
-                    otp_sent = True
-                    info = f"6-digit OTP sent to {email}."
+                username = (request.form.get("username") or "").strip()
+                email = (request.form.get("email") or "").strip().lower()
+                password = request.form.get("password") or ""
 
-    return render_template(
-        "signup.html",
-        active_page="signup",
-        error=error,
-        info=info,
-        otp_sent=otp_sent,
-        pending_username=pending.get("username", ""),
-        pending_email=pending.get("email", ""),
-    )
+                if not username or not email or not password:
+                    error = "Username, Gmail address, and password are all required."
+                elif not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username):
+                    error = "Username must be 3-24 characters (letters, numbers, _, ., -)."
+                elif username in users:
+                    error = "That username is already registered."
+                elif not email.endswith("@gmail.com"):
+                    error = "Please enter a valid @gmail.com address."
+                elif len(password) < 6:
+                    error = "Password must be at least 6 characters."
+                else:
+                    otp = f"{random.randint(100000, 999999)}"
+                    ok, send_err = send_otp_email(email, otp)
+                    if not ok:
+                        error = send_err
+                    else:
+                        session["pending_signup"] = {
+                            "username": username,
+                            "email": email,
+                            "password_hash": _hash_password(password),
+                            "otp": otp,
+                            "expires_at": _now_ts() + 600,
+                        }
+                        pending = session["pending_signup"]
+                        otp_sent = True
+                        info = f"6-digit OTP sent to {email}."
+
+        return render_template(
+            "signup.html",
+            active_page="signup",
+            error=error,
+            info=info,
+            otp_sent=otp_sent,
+            pending_username=pending.get("username", ""),
+            pending_email=pending.get("email", ""),
+        )
+    except Exception as exc:
+        print(f"[SIGNUP CRASH] {type(exc).__name__}: {exc}", flush=True)
+        traceback.print_exc()
+        return f"<pre>SIGNUP CRASH: {type(exc).__name__}: {exc}</pre>", 500
 
 
 @app.route("/login", methods=["GET", "POST"])
