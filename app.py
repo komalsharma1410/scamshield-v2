@@ -1,395 +1,477 @@
+import hashlib
 import json
 import os
 import random
-import shutil
+import re
+import secrets
 import smtplib
-import time
+import traceback
 from datetime import datetime
 from email.message import EmailMessage
+from functools import wraps
+from pathlib import Path
 
-import pytesseract
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from PIL import Image
-from werkzeug.security import check_password_hash, generate_password_hash
-from werkzeug.utils import secure_filename
+import pytesseract
 
-from detector import predict_message
+from detector import score_risk
+
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_FOLDER = BASE_DIR / "uploads"
+USERS_FILE = BASE_DIR / "users.json"
+REPORTS_FILE = BASE_DIR / "reports.json"
+
+UPLOAD_FOLDER.mkdir(exist_ok=True)
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "change-this-in-production")
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config["UPLOAD_FOLDER"] = str(UPLOAD_FOLDER)
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB
 
-REPORTS_FILE = "reports.json"
-USERS_FILE = "users.json"
-UPLOAD_FOLDER = "uploads"
-BUILDER_KEY = os.environ.get("BUILDER_KEY", "builder123")
+# Configure Tesseract binary path when present on Windows; fall back to PATH on Linux/Render.
+_win_tesseract = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+if os.environ.get("TESSERACT_CMD"):
+    pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+elif os.name == "nt" and _win_tesseract.exists():
+    pytesseract.pytesseract.tesseract_cmd = str(_win_tesseract)
 
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+GMAIL_USER = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
 
-tesseract_bin = shutil.which("tesseract") or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-if os.path.exists(tesseract_bin):
-    pytesseract.pytesseract.tesseract_cmd = tesseract_bin
-
-DEMO_SCAM_NUMBERS = {"1234567890", "911234567890", "0000000000", "9999999999"}
-DEMO_SCAM_LINKS = {
-    "https://abracadabragiligili.chu",
-    "http://abracadabragiligili.chu",
-    "abracadabragiligili.chu",
+SAMPLE_SCAM_NUMBERS = {
+    "+919876543210": "Reported for impersonating bank KYC support.",
+    "+919900112233": "Reported for fake digital arrest / CBI extortion calls.",
+    "+918800554433": "Reported for parcel customs fee phishing.",
 }
-RISKY_APP_KEYWORDS = [
-    ".apk", "apk", "mod", "crack", "hack", "free", "kyc", "refund",
-    "anydesk", "teamviewer", "quicksupport", "rustdesk", "remote",
-    "loan", "cashback", "bonus", "update", "verify", "bank",
-]
+
+RISKY_TLDS = (".tk", ".ml", ".ga", ".cf", ".gq", ".chu", ".xyz", ".top", ".click")
+SUSPICIOUS_APPS = {
+    "anydesk": "Remote-access tool frequently abused in screen-sharing scams.",
+    "teamviewer": "Remote-access tool; never install on instructions from callers.",
+    "quicksupport": "Remote-support client often used to drain UPI/banking apps.",
+    "apk": "Sideloaded APK installers bypass Play Store security checks.",
+}
 
 
-def load_json(path, default):
-    if not os.path.exists(path):
+def _load_json(path: Path, default):
+    if not path.exists():
         return default
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, type(default)) else default
+    except (OSError, json.JSONDecodeError):
         return default
 
 
-def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+def _save_json(path: Path, data) -> None:
+    try:
+        with path.open("w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    except OSError:
+        pass
 
 
-def load_users():
-    users = load_json(USERS_FILE, {})
-    if isinstance(users, dict) and "demo" in users:
-        users.pop("demo", None)
-        save_json(USERS_FILE, users)
-    return users if isinstance(users, dict) else {}
+def _hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(8)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+    return f"{salt}${digest}"
 
 
-def get_current_user_record():
-    user_key = session.get("user")
-    if not user_key:
-        return None, None
-    users = load_users()
-    record = users.get(user_key)
-    if isinstance(record, dict):
-        return user_key, record
-    return None, None
+def _verify_password(password: str, stored: str) -> bool:
+    if "$" not in stored:
+        return False
+    salt, digest = stored.split("$", 1)
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+    return secrets.compare_digest(candidate, digest)
 
 
-def get_current_user():
-    user_key, record = get_current_user_record()
-    if not user_key:
-        return None
-    return record.get("display_name") or user_key
+def _current_user() -> str | None:
+    username = session.get("user")
+    return username if isinstance(username, str) and username.strip() else None
 
 
-def save_report(sender, details, username, reporter_email="", report_type="message"):
-    reports = load_json(REPORTS_FILE, [])
-    reports.insert(0, {
-        "type": report_type,
-        "sender": sender,
-        "details": details,
-        "reported_by": username,
-        "reporter_email": reporter_email,
-        "time": datetime.now().strftime("%d %b %Y, %I:%M %p"),
-    })
-    save_json(REPORTS_FILE, reports)
+def _current_user_email() -> str:
+    username = _current_user()
+    if not username:
+        return ""
+    users = _load_json(USERS_FILE, {})
+    entry = users.get(username, {})
+    return entry.get("email", "") if isinstance(entry, dict) else ""
 
 
-def send_otp_email(to_email: str, otp: str) -> None:
-    gmail_user = os.environ.get("GMAIL_USER", "")
-    gmail_pass = os.environ.get("GMAIL_APP_PASSWORD", "")
-    if not gmail_user or not gmail_pass:
-        raise RuntimeError("GMAIL_USER and GMAIL_APP_PASSWORD environment variables are required.")
+def login_required(view_func):
+    @wraps(view_func)
+    def wrapped(*args, **kwargs):
+        if not _current_user():
+            return redirect(url_for("login", next=request.path))
+        return view_func(*args, **kwargs)
+    return wrapped
+
+
+def send_otp_email(recipient: str, otp: str) -> tuple[bool, str]:
+    if not GMAIL_USER or not GMAIL_APP_PASSWORD:
+        return False, "Gmail SMTP credentials are not configured on the server."
 
     msg = EmailMessage()
-    msg["Subject"] = "ScamShield — Gmail OTP Verification"
-    msg["From"] = gmail_user
-    msg["To"] = to_email
-    msg.set_content(f"Your ScamShield OTP is: {otp}\nIt expires in 5 minutes.")
+    msg["Subject"] = "ScamShield Verification OTP"
+    msg["From"] = GMAIL_USER
+    msg["To"] = recipient
+    msg.set_content(
+        f"Your ScamShield verification OTP is: {otp}\n\n"
+        "This code expires in 10 minutes. If you did not request it, ignore this email."
+    )
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(gmail_user, gmail_pass)
-        server.send_message(msg)
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=12) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+            server.send_message(msg)
+        return True, ""
+    except Exception as exc:
+        print(f"[OTP ERROR] {type(exc).__name__}: {exc}", flush=True)
+        return False, "Failed to send OTP email. Please check Gmail App Password and try again."
+
+
+def _extract_phones(text: str) -> list[str]:
+    matches = re.findall(r"(?:\+?\d[\d\s\-]{8,14}\d)", text)
+    cleaned = []
+    for m in matches:
+        norm = re.sub(r"[^\d+]", "", m)
+        if len(re.sub(r"\D", "", norm)) >= 10 and norm not in cleaned:
+            cleaned.append(norm)
+    return cleaned
+
+
+@app.context_processor
+def inject_globals():
+    return {
+        "current_user": _current_user(),
+        "reporter_email": _current_user_email(),
+    }
 
 
 @app.route("/")
-def home():
-    return render_template("index.html", current_user=get_current_user())
+def index():
+    return render_template("index.html", active_page="home")
 
 
 @app.route("/check", methods=["POST"])
-def check():
-    data = request.get_json(silent=True) or {}
-    return jsonify(predict_message(data.get("text", "")))
+def check_text():
+    payload = request.get_json(silent=True) or {}
+    text = (payload.get("text") or request.form.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "Please enter a message to analyze."}), 400
+    result = score_risk(text)
+    return jsonify(result)
+
+
+@app.route("/check-number", methods=["GET", "POST"])
+def check_number():
+    result = None
+    query = ""
+    if request.method == "POST":
+        query = (request.form.get("phone") or "").strip()
+        normalized = re.sub(r"[^\d+]", "", query)
+        digits = re.sub(r"\D", "", normalized)
+        matched_reason = None
+        for sample, reason in SAMPLE_SCAM_NUMBERS.items():
+            if digits and digits[-10:] in sample:
+                matched_reason = reason
+                break
+
+        reports = _load_json(REPORTS_FILE, [])
+        community_hits = [
+            r for r in reports
+            if isinstance(r, dict) and digits and digits[-10:] in re.sub(r"\D", "", str(r.get("sender", "")))
+        ]
+
+        if matched_reason or community_hits:
+            reasons = [matched_reason] if matched_reason else []
+            if community_hits:
+                reasons.append(f"Found in {len(community_hits)} community report(s).")
+            result = {
+                "verdict": "Scam Alert",
+                "risk_score": 88,
+                "reason": " ".join(reasons),
+            }
+        else:
+            result = {
+                "verdict": "No Reports Found",
+                "risk_score": 15,
+                "reason": "No known scam matches in sample or community reports. Still stay cautious with unexpected requests.",
+            }
+
+    return render_template(
+        "check_number.html",
+        active_page="check_number",
+        query=query,
+        result=result,
+        samples=SAMPLE_SCAM_NUMBERS,
+    )
+
+
+@app.route("/scan", methods=["GET", "POST"])
+def scan_link():
+    result = None
+    url_input = ""
+    if request.method == "POST":
+        url_input = (request.form.get("url") or "").strip()
+        lowered = url_input.lower()
+        reasons = []
+        score = 10
+
+        if any(lowered.endswith(tld) or f"{tld}/" in lowered for tld in RISKY_TLDS):
+            reasons.append("Uses a high-risk or uncommon top-level domain.")
+            score += 45
+        if any(k in lowered for k in ("login", "verify", "kyc", "update", "bank", "refund", "free")):
+            reasons.append("Contains credential-harvesting or urgency keywords.")
+            score += 25
+        if re.search(r"https?://\d+\.\d+\.\d+\.\d+", lowered):
+            reasons.append("Uses a raw IP address instead of a domain name.")
+            score += 25
+
+        score = min(score, 99)
+        result = {
+            "verdict": "Suspicious Link" if score >= 50 else "Looks Safe",
+            "risk_score": score,
+            "reasons": reasons or ["No obvious phishing indicators detected."],
+        }
+
+    return render_template("scan.html", active_page="scan", url_input=url_input, result=result)
+
+
+@app.route("/scan-app", methods=["GET", "POST"])
+def scan_app():
+    result = None
+    app_name = ""
+    if request.method == "POST":
+        app_name = (request.form.get("app_name") or "").strip()
+        lowered = app_name.lower()
+        matches = [desc for key, desc in SUSPICIOUS_APPS.items() if key in lowered]
+        if matches:
+            result = {
+                "verdict": "High Risk App",
+                "risk_score": 90,
+                "reasons": matches,
+            }
+        else:
+            result = {
+                "verdict": "No Known Red Flags",
+                "risk_score": 20,
+                "reasons": ["Verify publisher details and permissions on an official app store before installing."],
+            }
+
+    return render_template("scan_app.html", active_page="scan_app", app_name=app_name, result=result)
+
+
+@app.route("/scan-screenshot", methods=["GET", "POST"])
+def scan_screenshot():
+    result = None
+    extracted_text = ""
+    phones = []
+    error = None
+
+    if request.method == "POST":
+        file = request.files.get("screenshot")
+        if not file or not file.filename:
+            error = "Please select a screenshot image to scan."
+        else:
+            safe_name = f"{secrets.token_hex(8)}_{Path(file.filename).name}"
+            save_path = UPLOAD_FOLDER / safe_name
+            try:
+                file.save(save_path)
+                with Image.open(save_path) as img:
+                    extracted_text = pytesseract.image_to_string(img).strip()
+                phones = _extract_phones(extracted_text)
+                if extracted_text:
+                    risk = score_risk(extracted_text)
+                    result = {
+                        "verdict": risk.get("verdict", "Analyzed"),
+                        "risk_score": risk.get("risk_score", 0),
+                        "reasons": risk.get("reasons", []),
+                    }
+                else:
+                    error = "Could not read text from the screenshot. Try a clearer or higher-contrast image."
+            except Exception as exc:
+                print(f"[OCR ERROR] {type(exc).__name__}: {exc}", flush=True)
+                error = "Screenshot OCR is unavailable on this server right now."
+            finally:
+                if save_path.exists():
+                    try:
+                        save_path.unlink()
+                    except OSError:
+                        pass
+
+    return render_template(
+        "scan_screenshot.html",
+        active_page="scan_screenshot",
+        result=result,
+        extracted_text=extracted_text,
+        phones=phones,
+        error=error,
+    )
 
 
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
-    error = ""
-    info = ""
-    step = "request_otp"
+    error = None
+    info = None
+    otp_sent = bool(session.get("pending_signup"))
+    pending = session.get("pending_signup") or {}
 
     if request.method == "POST":
-        action = request.form.get("action", "send_otp")
-        users = load_users()
+        action = (request.form.get("action") or "send_otp").strip()
+        users = _load_json(USERS_FILE, {})
 
-        if action == "send_otp":
-            raw_username = " ".join(request.form.get("username", "").split())
-            username_key = raw_username.lower()
-            email = request.form.get("email", "").strip().lower()
-            password = request.form.get("password", "")
+        if action == "verify_otp":
+            entered_otp = (request.form.get("otp") or "").strip()
+            pending = session.get("pending_signup") or {}
+            if not pending:
+                error = "OTP session expired. Please request a new OTP."
+                otp_sent = False
+            elif datetime.utcnow().timestamp() > pending.get("expires_at", 0):
+                session.pop("pending_signup", None)
+                error = "OTP expired. Please request a new one."
+                otp_sent = False
+            elif not secrets.compare_digest(entered_otp, str(pending.get("otp", ""))):
+                error = "Invalid OTP. Please check your email and try again."
+                otp_sent = True
+            else:
+                username = pending["username"]
+                if username in users:
+                    error = "Username is already taken."
+                    otp_sent = True
+                else:
+                    users[username] = {
+                        "email": pending["email"],
+                        "password_hash": pending["password_hash"],
+                        "created_at": datetime.utcnow().isoformat(),
+                    }
+                    _save_json(USERS_FILE, users)
+                    session.pop("pending_signup", None)
+                    session["user"] = username
+                    return redirect(url_for("report"))
+        else:
+            username = (request.form.get("username") or "").strip()
+            email = (request.form.get("email") or "").strip().lower()
+            password = request.form.get("password") or ""
 
-            if not raw_username or not email or not password:
-                error = "Username, Gmail address, and password are required."
+            if not username or not email or not password:
+                error = "Username, Gmail address, and password are all required."
+            elif not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username):
+                error = "Username must be 3-24 characters (letters, numbers, _, ., -)."
+            elif username in users:
+                error = "That username is already registered."
             elif not email.endswith("@gmail.com"):
                 error = "Please enter a valid @gmail.com address."
-            elif username_key in users:
-                error = "Username already exists. Pick a unique username."
-            elif any(isinstance(u, dict) and u.get("email") == email for u in users.values()):
-                error = "This Gmail address is already registered."
+            elif len(password) < 6:
+                error = "Password must be at least 6 characters."
             else:
                 otp = f"{random.randint(100000, 999999)}"
-                session["pending_signup"] = {
-                    "username_key": username_key,
-                    "display_name": raw_username,
-                    "email": email,
-                    "password_hash": generate_password_hash(password),
-                    "otp": otp,
-                    "expires_at": time.time() + 300,
-                    "attempts": 0,
-                }
-                try:
-                    send_otp_email(email, otp)
-                    step = "verify_otp"
-                    info = f"OTP sent to {email}. Enter it below to complete sign up."
-                except Exception:
-                    error = "Failed to send OTP. Verify GMAIL_USER and GMAIL_APP_PASSWORD."
-
-        elif action == "verify_otp":
-            step = "verify_otp"
-            pending = session.get("pending_signup")
-            entered_otp = request.form.get("otp", "").strip()
-
-            if not pending:
-                error = "Sign-up session expired. Start again."
-                step = "request_otp"
-            elif time.time() > pending["expires_at"]:
-                session.pop("pending_signup", None)
-                error = "OTP expired. Request a new OTP."
-                step = "request_otp"
-            elif pending["attempts"] >= 5:
-                session.pop("pending_signup", None)
-                error = "Too many invalid OTP attempts. Start again."
-                step = "request_otp"
-            elif entered_otp != pending["otp"]:
-                pending["attempts"] += 1
-                session["pending_signup"] = pending
-                error = "Invalid OTP. Please try again."
-            else:
-                users = load_users()
-                if pending["username_key"] in users:
-                    error = "Username was just taken. Choose another username."
-                    step = "request_otp"
+                ok, send_err = send_otp_email(email, otp)
+                if not ok:
+                    error = send_err
                 else:
-                    users[pending["username_key"]] = {
-                        "email": pending["email"],
-                        "email_verified": True,
-                        "password_hash": pending["password_hash"],
-                        "display_name": pending["display_name"],
+                    session["pending_signup"] = {
+                        "username": username,
+                        "email": email,
+                        "password_hash": _hash_password(password),
+                        "otp": otp,
+                        "expires_at": datetime.utcnow().timestamp() + 600,
                     }
-                    save_json(USERS_FILE, users)
-                    session.pop("pending_signup", None)
-                    session["user"] = pending["username_key"]
-                    session["display_name"] = pending["display_name"]
-                    session["email"] = pending["email"]
-                    return redirect(url_for("report"))
+                    pending = session["pending_signup"]
+                    otp_sent = True
+                    info = f"6-digit OTP sent to {email}."
 
-    return render_template("signup.html", error=error, info=info, step=step, current_user=get_current_user())
+    return render_template(
+        "signup.html",
+        active_page="signup",
+        error=error,
+        info=info,
+        otp_sent=otp_sent,
+        pending_username=pending.get("username", ""),
+        pending_email=pending.get("email", ""),
+    )
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    error = ""
+    error = None
     if request.method == "POST":
-        raw_username = " ".join(request.form.get("username", "").split())
-        username_key = raw_username.lower()
-        password = request.form.get("password", "")
-        users = load_users()
-        record = users.get(username_key)
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        users = _load_json(USERS_FILE, {})
+        entry = users.get(username)
 
-        if isinstance(record, dict) and "password_hash" in record and check_password_hash(record["password_hash"], password):
-            session["user"] = username_key
-            session["display_name"] = record.get("display_name") or raw_username
-            session["email"] = record.get("email", "")
-            return redirect(url_for("report"))
+        if isinstance(entry, dict) and _verify_password(password, entry.get("password_hash", "")):
+            session["user"] = username
+            next_url = request.args.get("next") or url_for("report")
+            if not next_url.startswith("/"):
+                next_url = url_for("report")
+            return redirect(next_url)
         error = "Invalid username or password."
 
-    return render_template("login.html", error=error, current_user=get_current_user())
+    return render_template("login.html", active_page="login", error=error)
 
 
 @app.route("/logout")
 def logout():
     session.pop("user", None)
-    session.pop("display_name", None)
-    session.pop("email", None)
+    session.pop("pending_signup", None)
     return redirect(url_for("login"))
 
 
-@app.route("/scan-screenshot", methods=["GET", "POST"])
-def scan_screenshot():
-    extracted_text = ""
-    msg_result = None
-    phone_findings = []
-    error = ""
-
-    if request.method == "POST":
-        file = request.files.get("screenshot")
-        if not file or not file.filename:
-            error = "Please upload a screenshot."
-        else:
-            ext = os.path.splitext(secure_filename(file.filename))[1].lower()
-            if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
-                error = "Unsupported image format. Use PNG, JPG, JPEG, or WEBP."
-            else:
-                temp_path = os.path.join(UPLOAD_FOLDER, f"scan_{int(time.time() * 1000)}{ext}")
-                file.save(temp_path)
-                try:
-                    img = Image.open(temp_path).convert("RGB")
-                    extracted_text = pytesseract.image_to_string(img).strip()
-                finally:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-
-                if not extracted_text:
-                    error = "No readable text or phone numbers found in the screenshot."
-                else:
-                    msg_result = predict_message(extracted_text)
-                    for digits in msg_result["phones"]:
-                        flagged = digits in DEMO_SCAM_NUMBERS or len(digits) < 10
-                        phone_findings.append({
-                            "number": digits,
-                            "is_scam": flagged,
-                            "reason": "Flagged test/suspicious number" if flagged else "Format looks valid; verify sender",
-                        })
-
-    return render_template(
-        "scan_screenshot.html",
-        error=error,
-        extracted_text=extracted_text,
-        msg_result=msg_result,
-        phone_findings=phone_findings,
-        current_user=get_current_user(),
-    )
-
-
-@app.route("/check-number", methods=["GET", "POST"])
-def check_number():
-    phone = ""
-    result = ""
-    is_scam_num = False
-    if request.method == "POST":
-        phone = request.form.get("phone", "").strip()
-        digits = "".join(ch for ch in phone if ch.isdigit())
-        if digits in DEMO_SCAM_NUMBERS:
-            is_scam_num = True
-            result = "SCAM ALERT: Flagged test/suspicious number."
-        elif len(digits) < 10:
-            is_scam_num = True
-            result = "Suspicious Number: Fewer than 10 digits detected."
-        else:
-            result = f"Number format looks valid ({len(digits)} digits)."
-    return render_template("check_number.html", phone=phone, result=result, is_scam_num=is_scam_num, current_user=get_current_user())
-
-
-@app.route("/scan", methods=["GET", "POST"])
-def scan():
-    url = ""
-    status = ""
-    detail = ""
-    is_risky = False
-    if request.method == "POST":
-        url = request.form.get("url", "").strip()
-        lower_url = url.lower()
-        suspicious_words = ["login", "verify", "kyc", "free", "bonus", "prize", "bit.ly", "tinyurl", "abracadabragiligili", ".chu", ".apk"]
-        if lower_url in DEMO_SCAM_LINKS or not lower_url.startswith("https://") or any(w in lower_url for w in suspicious_words):
-            is_risky = True
-            status = "SCAM / PHISHING LINK ALERT"
-            detail = "High-risk or spoofed link pattern detected."
-        else:
-            status = "Basic Check Passed"
-            detail = "Link uses HTTPS with no obvious keyword flags."
-    return render_template("scan.html", url=url, status=status, detail=detail, is_risky=is_risky, current_user=get_current_user())
-
-
-@app.route("/scan-app", methods=["GET", "POST"])
-def scan_app():
-    app_name = ""
-    status = ""
-    detail = ""
-    flags = []
-    is_risky = False
-    if request.method == "POST":
-        app_name = request.form.get("app_name", "").strip()
-        lower_app = app_name.lower()
-        if any(k in lower_app for k in RISKY_APP_KEYWORDS):
-            is_risky = True
-            status = "MALICIOUS / HIGH-RISK APP WARNING"
-            detail = "Avoid sideloading or granting Accessibility/SMS permissions."
-            flags.append("Risky keyword or APK indicator detected.")
-        else:
-            status = "No Obvious Keyword Flags"
-            detail = "Verify developer and permissions in the official store."
-    return render_template("scan_app.html", app_name=app_name, status=status, detail=detail, flags=flags, is_risky=is_risky, current_user=get_current_user())
-
-
 @app.route("/report", methods=["GET", "POST"])
+@login_required
 def report():
-    user_key, record = get_current_user_record()
-    if not user_key or not record:
-        return redirect(url_for("login"))
-
-    current_user = record.get("display_name") or user_key
-    reporter_email = record.get("email") or session.get("email") or ""
-
+    reports = _load_json(REPORTS_FILE, [])
     submitted = False
-    error = ""
-    if request.method == "POST":
-        report_type = request.form.get("report_type", "message").strip()
-        sender = request.form.get("sender", "").strip()
-        details = request.form.get("details", "").strip()
-        if not reporter_email:
-            error = "No verified Gmail found on your account. Please sign up again with Gmail OTP."
-        elif sender and details:
-            save_report(sender, details, current_user, reporter_email=reporter_email, report_type=report_type)
-            submitted = True
-        else:
-            error = "Please enter both the target (number/sender/link/app) and details."
 
-    is_builder = request.args.get("key") == BUILDER_KEY
-    reports = load_json(REPORTS_FILE, []) if is_builder else []
+    if request.method == "POST":
+        entry = {
+            "type": (request.form.get("type") or "Message / SMS").strip(),
+            "sender": (request.form.get("sender") or "").strip(),
+            "details": (request.form.get("details") or "").strip(),
+            "reported_by": _current_user(),
+            "reporter_email": _current_user_email(),
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+        reports.insert(0, entry)
+        _save_json(REPORTS_FILE, reports)
+        submitted = True
+
     return render_template(
         "report.html",
-        submitted=submitted,
-        error=error,
+        active_page="report",
         reports=reports,
-        is_builder=is_builder,
-        current_user=current_user,
-        reporter_email=reporter_email,
+        submitted=submitted,
     )
-
-
-@app.route("/builder")
-def builder():
-    is_builder = request.args.get("key") == BUILDER_KEY
-    reports = load_json(REPORTS_FILE, []) if is_builder else []
-    return render_template("report.html", submitted=False, error="", reports=reports, is_builder=is_builder, current_user=get_current_user(), reporter_email=session.get("email", ""))
 
 
 @app.route("/safety")
 def safety():
-    return render_template("safety.html", current_user=get_current_user())
+    return render_template("safety.html", active_page="safety")
+
+
+@app.errorhandler(500)
+def handle_500(exc):
+    print("=== 500 ERROR ===", flush=True)
+    traceback.print_exc()
+    return render_template("login.html", active_page="login", error="Something went wrong on the server."), 500
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=os.environ.get("FLASK_DEBUG") == "1")
