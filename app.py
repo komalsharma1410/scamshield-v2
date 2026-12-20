@@ -1,4 +1,5 @@
 import hashlib
+import html
 import json
 import os
 import random
@@ -340,103 +341,137 @@ def scan_screenshot():
     )
 
 
-@app.route("/ping-signup")
-def ping_signup():
-    return "SIGNUP_ROUTE_ALIVE", 200
-
-
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
+    error = None
+    info = None
+    show_otp = False
+    username_val = ""
+    email_val = ""
+
     try:
-        if request.method == "POST" and request.form.get("action") == "restart":
-            session.pop("pending_signup", None)
-            return redirect(url_for("signup"))
-
-        pending = session.get("pending_signup")
-        if not isinstance(pending, dict):
-            pending = {}
-        if pending and _now_ts() > float(pending.get("expires_at", 0) or 0):
-            session.pop("pending_signup", None)
-            pending = {}
-
-        error = None
-        info = None
-        otp_sent = bool(pending)
-
         if request.method == "POST":
             action = (request.form.get("action") or "send_otp").strip()
             users = _load_json(USERS_FILE, {})
             if not isinstance(users, dict):
                 users = {}
 
-            if action == "verify_otp":
+            if action == "restart":
+                session.pop("pending_signup", None)
+                info = "Cleared previous signup attempt."
+
+            elif action == "verify_otp":
                 entered_otp = (request.form.get("otp") or "").strip()
-                if not pending:
-                    error = "OTP session expired. Enter your details again."
-                    otp_sent = False
+                pending = session.get("pending_signup")
+                if not isinstance(pending, dict):
+                    error = "OTP expired or missing. Enter your details again."
+                elif _now_ts() > float(pending.get("expires_at", 0) or 0):
+                    session.pop("pending_signup", None)
+                    error = "OTP expired. Enter your details again."
                 elif not secrets.compare_digest(entered_otp, str(pending.get("otp", ""))):
-                    error = "Invalid OTP. Please check your email and try again."
-                    otp_sent = True
+                    error = "Wrong OTP. Check Gmail and try again."
+                    show_otp = True
+                    username_val = str(pending.get("username", ""))
+                    email_val = str(pending.get("email", ""))
                 else:
-                    username = pending["username"]
-                    if username in users:
-                        error = "Username is already taken."
-                        otp_sent = True
-                    else:
-                        users[username] = {
-                            "email": pending["email"],
-                            "password_hash": pending["password_hash"],
-                            "created_at": datetime.now(timezone.utc).isoformat(),
-                        }
-                        _save_json(USERS_FILE, users)
-                        session.pop("pending_signup", None)
-                        session["user"] = username
-                        return redirect(url_for("report"))
+                    uname = str(pending["username"])
+                    users[uname] = {
+                        "email": str(pending["email"]),
+                        "password_hash": str(pending["password_hash"]),
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    _save_json(USERS_FILE, users)
+                    session.pop("pending_signup", None)
+                    session["user"] = uname
+                    return redirect(url_for("report"))
+
             else:
-                username = (request.form.get("username") or "").strip()
-                email = (request.form.get("email") or "").strip().lower()
+                username_val = (request.form.get("username") or "").strip()
+                email_val = (request.form.get("email") or "").strip().lower()
                 password = request.form.get("password") or ""
 
-                if not username or not email or not password:
-                    error = "Username, Gmail address, and password are all required."
-                elif not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username):
-                    error = "Username must be 3-24 characters (letters, numbers, _, ., -)."
-                elif username in users:
-                    error = "That username is already registered."
-                elif not email.endswith("@gmail.com"):
-                    error = "Please enter a valid @gmail.com address."
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username_val):
+                    error = "Username must be 3-24 chars (letters, numbers, _, ., -)."
+                elif username_val in users:
+                    error = "Username already taken."
+                elif not email_val.endswith("@gmail.com"):
+                    error = "Enter a valid @gmail.com address."
                 elif len(password) < 6:
                     error = "Password must be at least 6 characters."
                 else:
                     otp = f"{random.randint(100000, 999999)}"
-                    ok, send_err = send_otp_email(email, otp)
+                    ok, send_err = send_otp_email(email_val, otp)
                     if not ok:
                         error = send_err
                     else:
                         session["pending_signup"] = {
-                            "username": username,
-                            "email": email,
+                            "username": username_val,
+                            "email": email_val,
                             "password_hash": _hash_password(password),
                             "otp": otp,
                             "expires_at": _now_ts() + 600,
                         }
-                        pending = session["pending_signup"]
-                        otp_sent = True
-                        info = f"6-digit OTP sent to {email}."
+                        show_otp = True
+                        info = f"OTP sent to {email_val}."
 
-        return render_template(
-            "signup.html",
-            active_page="signup",
-            error=error,
-            info=info,
-            otp_sent=otp_sent,
-            pending_username=pending.get("username", ""),
-            pending_email=pending.get("email", ""),
-        )
+        safe_user = html.escape(username_val)
+        safe_email = html.escape(email_val)
+
+        alert_html = ""
+        if error:
+            alert_html = (
+                '<div style="background:#3b1118;color:#fecdd3;padding:10px 12px;'
+                f'border-radius:8px;margin-bottom:14px;">{html.escape(error)}</div>'
+            )
+        elif info:
+            alert_html = (
+                '<div style="background:#0f293a;color:#bae6fd;padding:10px 12px;'
+                f'border-radius:8px;margin-bottom:14px;">{html.escape(info)}</div>'
+            )
+
+        if show_otp:
+            body_html = f"""
+              <p style="color:#94a3b8;margin:0 0 14px;">Code sent to <b>{safe_email}</b> for <b>{safe_user}</b>.</p>
+              <form method="POST" action="/signup" style="display:grid;gap:12px;">
+                <label>6-Digit OTP</label>
+                <input name="otp" maxlength="6" required placeholder="123456" style="padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;" />
+                <div style="display:flex;gap:10px;">
+                  <button type="submit" name="action" value="verify_otp" style="flex:1;padding:11px;border:0;border-radius:8px;background:#22d3ee;color:#04131c;font-weight:700;cursor:pointer;">Verify &amp; Create Account</button>
+                  <button type="submit" name="action" value="restart" formnovalidate style="padding:11px 16px;border:1px solid #475569;border-radius:8px;background:transparent;color:#e2e8f0;cursor:pointer;">Restart</button>
+                </div>
+              </form>
+            """
+        else:
+            body_html = f"""
+              <form method="POST" action="/signup" style="display:grid;gap:12px;">
+                <label>Username</label>
+                <input name="username" value="{safe_user}" required placeholder="Choose a unique username" style="padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;" />
+                <label>Gmail Address</label>
+                <input name="email" type="email" value="{safe_email}" required placeholder="you@gmail.com" style="padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;" />
+                <label>Password</label>
+                <input name="password" type="password" minlength="6" required placeholder="At least 6 characters" style="padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;" />
+                <button type="submit" name="action" value="send_otp" style="padding:11px;border:0;border-radius:8px;background:#22d3ee;color:#04131c;font-weight:700;cursor:pointer;">Send OTP</button>
+              </form>
+            """
+
+        return f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign Up — ScamShield</title></head>
+<body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#060911;color:#f8fafc;font-family:system-ui,sans-serif;">
+  <div style="width:min(440px,92vw);background:#0f172a;border:1px solid #1e293b;border-radius:14px;padding:24px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <strong>ScamShield</strong>
+      <a href="/login" style="color:#38bdf8;text-decoration:none;font-size:14px;">Login</a>
+    </div>
+    <h1 style="margin:0 0 6px;font-size:24px;">Create Account</h1>
+    <p style="color:#94a3b8;margin:0 0 16px;font-size:14px;">Username, Gmail OTP, and password.</p>
+    {alert_html}
+    {body_html}
+  </div>
+</body></html>""", 200
     except Exception as exc:
-        print(f"[SIGNUP CRASH] {type(exc).__name__}: {exc}", flush=True)
         traceback.print_exc()
-        return f"<pre>SIGNUP CRASH: {type(exc).__name__}: {exc}</pre>", 500
+        return f"<pre>SIGNUP_ERR: {type(exc).__name__}: {html.escape(str(exc))}</pre>", 500
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -504,7 +539,7 @@ def safety():
 def handle_500(exc):
     print("=== 500 ERROR ===", flush=True)
     traceback.print_exc()
-    return f"Server error on this route: {exc}", 500
+    return f"Server error on this route: {html.escape(str(exc))}", 500
 
 
 if __name__ == "__main__":
