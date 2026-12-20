@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% block title %}ScamShield{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body>
+  <nav class="navbar">
+    <a href="{{ url_for('index') }}">ScamShield</a>
+    <a href="{{ url_for('scan') }}">Scan</a>
+    <a href="{{ url_for('check_number') }}">Number Check</a>
+    <a href="{{ url_for('scan_app') }}">App Scan</a>
+    <a href="{{ url_for('scan_screenshot') }}">Screenshot</a>
+    <a href="{{ url_for('report') }}">Report</a>
+    <a href="{{ url_for('safety') }}">Safety</a>
+    {% if session.get('user') %}
+      <a href="{{ url_for('logout') }}">Logout</a>
+    {% else %}
+      <a href="{{ url_for('login') }}">Login</a>
+      <a href="{{ url_for('signup') }}">Sign Up</a>
+    {% endif %}
+  </nav>
+
+  <main class="container">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for category, msg in messages %}
+          <div class="alert {{ category }}">{{ msg }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

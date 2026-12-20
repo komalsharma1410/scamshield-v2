@@ -1,163 +1,100 @@
 import re
-from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "scam_model.joblib"
+PHONE_REGEX = re.compile(r"(?:\+?\d{1,3}[\s-]?)?(?:\d[\s-]?){9,13}\d")
+URL_REGEX = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 
-_MODEL = None
-_MODEL_LOADED = False
+HIGH_RISK_PATTERNS = [
+    (r"\b(digital arrest|cbi|narcotics|supreme court warrant|money laundering)\b", "Digital Arrest Scam", 0.95),
+    (r"\b(anydesk|teamviewer|quicksupport|rustdesk|mod\s*apk|cracked\s*apk|\.apk\b)\b", "Malicious App / APK Scam", 0.92),
+    (r"\b(share|send|tell)\s+(your\s+)?(otp|pin|cvv|mpin)\b", "Phishing / Financial Scam", 0.92),
+]
 
+SCAM_WEIGHTS = [
+    (r"\b(urgent|final notice|immediately|suspended|blocked|account will be)\b", 0.25),
+    (r"\b(kyc|pan|debit card|lottery|prize|cashback|reward|refund)\b", 0.25),
+    (r"\b(click (the )?link|unverified|register with fee|work from home)\b", 0.25),
+    (r"\b(police|cyber cell|warrant|parcel|customs)\b", 0.30),
+]
 
-def _load_model():
-    global _MODEL, _MODEL_LOADED
-    if _MODEL_LOADED:
-        return _MODEL
-    _MODEL_LOADED = True
-    if not MODEL_PATH.exists():
-        return None
-    try:
-        import joblib  # type: ignore
-
-        _MODEL = joblib.load(MODEL_PATH)
-    except Exception:
-        _MODEL = None
-    return _MODEL
+SAFE_PATTERNS = [
+    r"\bnever share (this )?otp\b",
+    r"\bif this was not you\b",
+    r"\b(ticket is confirmed|lecture|notes|lab|assignment|deadline|slides|meeting link)\b",
+]
 
 
 def extract_phones(text: str) -> list[str]:
-    if not text:
-        return []
-    matches = re.findall(r"(?:\+?\d[\d\s\-]{8,14}\d)", text)
-    phones: list[str] = []
-    for raw in matches:
-        normalized = re.sub(r"[^\d+]", "", raw)
-        digits = re.sub(r"\D", "", normalized)
-        if len(digits) >= 10 and normalized not in phones:
-            phones.append(normalized)
+    phones = []
+    for match in PHONE_REGEX.findall(text or ""):
+        digits = "".join(ch for ch in match if ch.isdigit())
+        if 10 <= len(digits) <= 15 and digits not in phones:
+            phones.append(digits)
     return phones
 
 
 def extract_urls(text: str) -> list[str]:
-    if not text:
-        return []
-    pattern = r"(?:https?://|www\.)[^\s<>\"']+"
-    matches = re.findall(pattern, text, flags=re.IGNORECASE)
-    urls: list[str] = []
-    for u in matches:
-        cleaned = u.rstrip(".,);!?]")
-        if cleaned not in urls:
-            urls.append(cleaned)
-    return urls
+    return URL_REGEX.findall(text or "")
 
 
 def detect_category(text: str) -> str:
-    lowered = (text or "").lower()
-    if any(k in lowered for k in ("cbi", "police", "court", "cybercrime", "arrest", "warrant", "fir")):
-        return "Digital Arrest / Impersonation"
-    if any(k in lowered for k in ("kyc", "account blocked", "bank", "pan", "aadhaar", "upi", "pin", "otp")):
-        return "Banking / KYC Phishing"
-    if any(k in lowered for k in ("parcel", "courier", "customs", "fedex", "dhl", "delivery")):
-        return "Parcel / Delivery Scam"
-    if any(k in lowered for k in ("anydesk", "teamviewer", "quicksupport", "apk", "install")):
-        return "Malicious App / Remote Access"
-    if any(k in lowered for k in ("lottery", "prize", "cashback", "refund", "loan", "job", "part-time")):
-        return "Reward / Job / Refund Fraud"
-    return "General Message"
+    lower = text.lower()
+    if any(k in lower for k in ["digital arrest", "cbi", "police", "narcotics", "warrant", "money laundering", "cyber cell"]):
+        return "Digital Arrest Scam"
+    if any(k in lower for k in [".apk", "apk", "anydesk", "teamviewer", "remote access", "mod apk", "cracked"]):
+        return "Malicious App / APK Scam"
+    if any(k in lower for k in ["cvv", "pin", "lottery", "prize", "kyc", "electricity", "refund", "blocked"]):
+        return "Phishing / Financial Scam"
+    return "General Scam"
 
 
 def predict_message(text: str) -> dict:
-    cleaned = (text or "").strip()
-    if not cleaned:
+    clean_text = (text or "").strip()
+    if not clean_text:
         return {
-            "verdict": "No Input",
-            "risk_score": 0,
-            "category": "General Message",
-            "reasons": ["No message text provided."],
+            "is_scam": False,
+            "status": "Empty Message",
+            "category": "None",
+            "confidence": 0.0,
             "phones": [],
             "urls": [],
         }
 
-    lowered = cleaned.lower()
-    phones = extract_phones(cleaned)
-    urls = extract_urls(cleaned)
-    category = detect_category(cleaned)
+    phones = extract_phones(clean_text)
+    urls = extract_urls(clean_text)
+    lower = clean_text.lower()
 
-    rules = [
-        (r"\b(otp|one[\s-]?time password|pin|cvv)\b", 32, "Requests OTP, PIN, or security code."),
-        (r"\b(digital arrest|cbi|police|court|warrant|summons)\b", 42, "Uses law-enforcement or digital arrest intimidation."),
-        (r"\b(kyc|suspend|suspended|blocked|freeze|frozen)\b", 28, "Creates urgency around account suspension or KYC."),
-        (r"\b(anydesk|teamviewer|quicksupport|\.apk|sideload)\b", 45, "Pushes remote-access tools or sideloaded apps."),
-        (r"\b(refund|cashback|lottery|prize|claim now|urgent)\b", 22, "Uses reward or urgency triggers."),
-        (r"\b(parcel|customs|undelivered|courier)\b", 24, "Claims a held parcel or customs fee."),
-    ]
+    for pattern, category, conf in HIGH_RISK_PATTERNS:
+        if re.search(pattern, lower):
+            return {
+                "is_scam": True,
+                "status": f"Scam Alert — {category}",
+                "category": category,
+                "confidence": round(conf * 100, 1),
+                "phones": phones,
+                "urls": urls,
+            }
 
-    score = 8
-    reasons: list[str] = []
+    score = sum(weight for pattern, weight in SCAM_WEIGHTS if re.search(pattern, lower))
+    safe_hits = sum(1 for pattern in SAFE_PATTERNS if re.search(pattern, lower))
+    score = max(0.0, min(1.0, score - 0.25 * safe_hits))
 
-    for pattern, points, label in rules:
-        if re.search(pattern, lowered):
-            score += points
-            reasons.append(label)
-
-    risky_tlds = (".tk", ".ml", ".ga", ".cf", ".gq", ".chu", ".xyz", ".top", ".click")
-    if any(u.lower().endswith(tld) for u in urls for tld in risky_tlds):
-        score += 30
-        reasons.append("Contains a high-risk or uncommon link domain.")
-    elif urls:
-        score += 10
-        reasons.append("Contains external link(s); verify sender before clicking.")
-
-    if phones:
-        reasons.append(f"Detected phone number(s): {', '.join(phones)}.")
-
-    # Optional ML nudge only when a trained model loads cleanly and agrees on high confidence.
-    model = _load_model()
-    if model is not None:
-        try:
-            if hasattr(model, "predict_proba"):
-                proba = float(model.predict_proba([cleaned])[0][1])
-                if proba >= 0.80:
-                    score = max(score, int(round(proba * 100)))
-            else:
-                pred = int(model.predict([cleaned])[0])
-                if pred == 1:
-                    score = max(score, 70)
-        except Exception:
-            pass
-
-    # Lower false positives on routine transactional messages without high-risk triggers.
-    legit_markers = ("pnr", "irctc", "seat", "coach", "invoice", "receipt", "order #", "scheduled")
-    if score < 45 and any(m in lowered for m in legit_markers) and not reasons:
-        score = 10
-
-    score = max(0, min(99, score))
-    if score >= 60:
-        verdict = "Scam Alert"
-    elif score >= 35:
-        verdict = "Suspicious"
-    else:
-        verdict = "Looks Safe"
-
-    if not reasons:
-        reasons.append("No strong scam indicators detected.")
+    is_scam = score >= 0.65
+    if is_scam:
+        category = detect_category(clean_text)
+        return {
+            "is_scam": True,
+            "status": f"Scam Alert — {category}",
+            "category": category,
+            "confidence": round(min(0.95, max(0.68, score)) * 100, 1),
+            "phones": phones,
+            "urls": urls,
+        }
 
     return {
-        "verdict": verdict,
-        "risk_score": score,
-        "category": category,
-        "reasons": reasons,
+        "is_scam": False,
+        "status": "Looks Safe",
+        "category": "Safe",
+        "confidence": round((1.0 - score) * 100, 1),
         "phones": phones,
         "urls": urls,
-    }
-
-
-def score_risk(text: str) -> dict:
-    payload = predict_message(text or "")
-    return {
-        "verdict": payload.get("verdict", "Analyzed"),
-        "risk_score": payload.get("risk_score", 0),
-        "category": payload.get("category", "General Message"),
-        "reasons": payload.get("reasons", []),
-        "phones": payload.get("phones", []),
-        "urls": payload.get("urls", []),
     }
