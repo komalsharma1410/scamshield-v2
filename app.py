@@ -6,7 +6,7 @@ import re
 import secrets
 import smtplib
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
@@ -62,6 +62,10 @@ SUSPICIOUS_APPS = {
 }
 
 
+def _now_ts() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
 def _load_json(path: Path, default):
     if not path.exists():
         return default
@@ -83,7 +87,9 @@ def _save_json(path: Path, data) -> None:
 
 def _hash_password(password: str, salt: str | None = None) -> str:
     salt = salt or secrets.token_hex(8)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+    ).hex()
     return f"{salt}${digest}"
 
 
@@ -91,7 +97,9 @@ def _verify_password(password: str, stored: str) -> bool:
     if "$" not in stored:
         return False
     salt, digest = stored.split("$", 1)
-    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+    candidate = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+    ).hex()
     return secrets.compare_digest(candidate, digest)
 
 
@@ -115,6 +123,7 @@ def login_required(view_func):
         if not _current_user():
             return redirect(url_for("login", next=request.path))
         return view_func(*args, **kwargs)
+
     return wrapped
 
 
@@ -193,8 +202,11 @@ def check_number():
 
         reports = _load_json(REPORTS_FILE, [])
         community_hits = [
-            r for r in reports
-            if isinstance(r, dict) and digits and digits[-10:] in re.sub(r"\D", "", str(r.get("sender", "")))
+            r
+            for r in reports
+            if isinstance(r, dict)
+            and digits
+            and digits[-10:] in re.sub(r"\D", "", str(r.get("sender", "")))
         ]
 
         if matched_reason or community_hits:
@@ -270,10 +282,14 @@ def scan_app():
             result = {
                 "verdict": "No Known Red Flags",
                 "risk_score": 20,
-                "reasons": ["Verify publisher details and permissions on an official app store before installing."],
+                "reasons": [
+                    "Verify publisher details and permissions on an official app store before installing."
+                ],
             }
 
-    return render_template("scan_app.html", active_page="scan_app", app_name=app_name, result=result)
+    return render_template(
+        "scan_app.html", active_page="scan_app", app_name=app_name, result=result
+    )
 
 
 @app.route("/scan-screenshot", methods=["GET", "POST"])
@@ -330,7 +346,7 @@ def signup():
     info = None
 
     pending = session.get("pending_signup") or {}
-    if pending and datetime.utcnow().timestamp() > pending.get("expires_at", 0):
+    if pending and _now_ts() > pending.get("expires_at", 0):
         session.pop("pending_signup", None)
         pending = {}
     otp_sent = bool(pending)
@@ -350,7 +366,7 @@ def signup():
             if not pending:
                 error = "OTP session expired. Please request a new OTP."
                 otp_sent = False
-            elif datetime.utcnow().timestamp() > pending.get("expires_at", 0):
+            elif _now_ts() > pending.get("expires_at", 0):
                 session.pop("pending_signup", None)
                 pending = {}
                 error = "OTP expired. Please request a new one."
@@ -367,7 +383,7 @@ def signup():
                     users[username] = {
                         "email": pending["email"],
                         "password_hash": pending["password_hash"],
-                        "created_at": datetime.utcnow().isoformat(),
+                        "created_at": datetime.now(timezone.utc).isoformat(),
                     }
                     _save_json(USERS_FILE, users)
                     session.pop("pending_signup", None)
@@ -399,7 +415,7 @@ def signup():
                         "email": email,
                         "password_hash": _hash_password(password),
                         "otp": otp,
-                        "expires_at": datetime.utcnow().timestamp() + 600,
+                        "expires_at": _now_ts() + 600,
                     }
                     pending = session["pending_signup"]
                     otp_sent = True
@@ -425,7 +441,9 @@ def login():
         users = _load_json(USERS_FILE, {})
         entry = users.get(username)
 
-        if isinstance(entry, dict) and _verify_password(password, entry.get("password_hash", "")):
+        if isinstance(entry, dict) and _verify_password(
+            password, entry.get("password_hash", "")
+        ):
             session["user"] = username
             next_url = request.args.get("next") or url_for("report")
             if not next_url.startswith("/"):
@@ -479,7 +497,7 @@ def safety():
 def handle_500(exc):
     print("=== 500 ERROR ===", flush=True)
     traceback.print_exc()
-    return render_template("login.html", active_page="login", error="Something went wrong on the server."), 500
+    return f"Server error on this route: {exc}", 500
 
 
 if __name__ == "__main__":
